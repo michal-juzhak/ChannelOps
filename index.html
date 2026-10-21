@@ -149,7 +149,7 @@
         <div id="packAddAlphaOptions" class="hidden">
           <div class="inline">
             <span class="pill">1.1 Add alpha</span>
-            <span class="hint">Drop Base + Alpha (assumed grayscale → uses R only). Then press PROCESS.</span>
+            <span class="hint">Drop Base + Alpha (grayscale → uses R only). Alpha is resized to Base using nearest-neighbour sampling.</span>
           </div>
 
           <div class="sep"></div>
@@ -305,7 +305,7 @@
 
           <div class="inline" style="margin-top:12px;">
             <button id="clearPackAll" type="button" class="ghost">Clear all slots</button>
-            <span class="tiny muted">Output resolution follows the first filled slot (others are resized to match).</span>
+            <span class="tiny muted">Resolution follows the first filled slot in R/G/B/A order; others use nearest-neighbour resizing.</span>
           </div>
         </div>
 
@@ -352,7 +352,7 @@
         <div class="inline">
           <button id="clearBtn" type="button">Clear log</button>
           <button id="clearMain" type="button" class="ghost">Clear main</button>
-          <span class="tiny muted">No uploads. Everything stays in your browser.</span>
+          <span class="tiny muted">No uploads. Everything stays in your browser. PNG channels are preserved as raw 8-bit values; other formats use browser decoding. 16-bit PNGs must be converted first.</span>
         </div>
       </div>
     </div>
@@ -360,6 +360,7 @@
     <canvas id="c" class="hidden"></canvas>
   </main>
 
+<script src="vendor/png-codec.js"></script>
 <script>
 (() => {
   const el = (id) => document.getElementById(id);
@@ -431,6 +432,7 @@
   let packAFile = null;
 
   let mainFile = null; // for unpack ops
+  let processing = false;
 
   // Track object URLs to avoid leaks
   const urlByKey = new Map();
@@ -509,9 +511,9 @@
   }
 
   function looksLikeORM(name) {
-    const n = name.toLowerCase();
+    const n = baseName(name).toLowerCase();
     return (
-      n.includes('orm') ||
+      /(^|[^a-z0-9])orm($|[^a-z0-9])/.test(n) ||
       n.includes('occlusionroughnessmetallic') ||
       (n.includes('occlusion') && n.includes('rough') && n.includes('metal')) ||
       (n.includes('_o') && n.includes('_r') && n.includes('_m'))
@@ -538,8 +540,8 @@
 	  if (op === 'unpack_all') ok = !!mainFile;
 	  if (op === 'unpack_one') ok = !!mainFile;
 
-	  processBtn.disabled = !ok;
-	  processBtn.classList.toggle('ready', ok);
+	  processBtn.disabled = processing || !ok;
+	  processBtn.classList.toggle('ready', !processing && ok);
 	}
 
 
@@ -608,37 +610,42 @@
   }
 
   // ---------- Image IO ----------
-  async function fileToBitmap(file) {
-    const url = URL.createObjectURL(file);
+  async function fileToImageData(file) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (PNGCodec.hasPngSignature(bytes)) return PNGCodec.decodeRGBA(bytes);
+    if (file.type === 'image/png' || /\.png$/i.test(file.name)) throw new Error('Invalid PNG file.');
+    // Non-PNG formats retain browser decoding; PNG data never goes through canvas.
+    const bmp = await createImageBitmap(file);
     try {
-      const img = new Image();
-      img.decoding = 'async';
-      img.src = url;
-      await img.decode();
-      return await createImageBitmap(img);
+      const canvas = el('c');
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bmp, 0, 0);
+      return ctx.getImageData(0, 0, bmp.width, bmp.height);
     } finally {
-      URL.revokeObjectURL(url);
+      bmp.close();
     }
   }
 
-  function drawBitmapToImageData(bmp, targetW = bmp.width, targetH = bmp.height) {
-    const canvas = el('c');
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.clearRect(0, 0, targetW, targetH);
-    // Resamples if sizes differ (by design)
-    ctx.drawImage(bmp, 0, 0, targetW, targetH);
-    return ctx.getImageData(0, 0, targetW, targetH);
+  function resizeImageData(src, width, height) {
+    if (src.width === width && src.height === height) return src;
+    const out = new ImageData(width, height);
+    // Sample all four raw channels without alpha compositing or interpolation.
+    for (let y = 0; y < height; y++) {
+      const sy = Math.min(src.height - 1, Math.floor((y + 0.5) * src.height / height));
+      for (let x = 0; x < width; x++) {
+        const sx = Math.min(src.width - 1, Math.floor((x + 0.5) * src.width / width));
+        const i = (sy * src.width + sx) * 4;
+        out.data.set(src.data.subarray(i, i + 4), (y * width + x) * 4);
+      }
+    }
+    return out;
   }
 
   function imageDataToBlob(imgData) {
-    const canvas = el('c');
-    canvas.width = imgData.width;
-    canvas.height = imgData.height;
-    const ctx = canvas.getContext('2d');
-    ctx.putImageData(imgData, 0, 0);
-    return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    return new Blob([PNGCodec.encode({ width: imgData.width, height: imgData.height,
+      data: imgData.data, channels: 4, depth: 8 })], { type: 'image/png' });
   }
 
   function downloadBlob(blob, filename) {
@@ -781,22 +788,34 @@
 
   // ---------- PROCESS (no auto export) ----------
   async function processCurrent() {
+    if (processing) return;
     const op = opSel.value;
+    const baseFile = addAlphaBaseFile, alphaFile = addAlphaAlphaFile;
+    const alphaInverted = invertAlpha.checked;
+    const file = mainFile, channel = singleChannelSel.value;
+    const slots = [
+      { file: packRFile, channel: chPackR.value, invert: invPackR.checked },
+      { file: packGFile, channel: chPackG.value, invert: invPackG.checked },
+      { file: packBFile, channel: chPackB.value, invert: invPackB.checked },
+      { file: packAFile, channel: chPackA.value, invert: invPackA.checked },
+    ];
+    processing = true;
+    updateProcessEnabled();
     setStatus("Working…");
 
     try {
       if (op === 'pack_add_alpha') {
-        if (!addAlphaBaseFile || !addAlphaAlphaFile) throw new Error("Need both Base and Alpha.");
-        await opPackAddAlpha(addAlphaBaseFile, addAlphaAlphaFile);
+        if (!baseFile || !alphaFile) throw new Error("Need both Base and Alpha.");
+        await opPackAddAlpha(baseFile, alphaFile, alphaInverted);
       } else if (op === 'pack_custom') {
-        if (!(packRFile || packGFile || packBFile || packAFile)) throw new Error("Drop at least one slot.");
-        await opPackCustomFourSlots();
+        if (!slots.some(slot => slot.file)) throw new Error("Drop at least one slot.");
+        await opPackCustomFourSlots(slots);
       } else if (op === 'unpack_all') {
-        if (!mainFile) throw new Error("Drop an image into Main.");
-        await opUnpackAll(mainFile);
+        if (!file) throw new Error("Drop an image into Main.");
+        await opUnpackAll(file);
       } else if (op === 'unpack_one') {
-        if (!mainFile) throw new Error("Drop an image into Main.");
-        await opUnpackOne(mainFile, singleChannelSel.value);
+        if (!file) throw new Error("Drop an image into Main.");
+        await opUnpackOne(file, channel);
       } else {
         throw new Error("Unknown operation.");
       }
@@ -806,6 +825,9 @@
       console.error(err);
       setStatus("Error", "warn");
       log("ERROR: " + (err?.message || String(err)));
+    } finally {
+      processing = false;
+      updateProcessEnabled();
     }
   }
 
@@ -813,18 +835,19 @@
 
   // Optional: press Enter to process
   window.addEventListener('keydown', (e) => {
-    if (e.key === "Enter" && !processBtn.disabled) processBtn.click();
+    if (e.key === "Enter" && !e.repeat && !processBtn.disabled &&
+        !e.target.closest('button, input, select, textarea, [contenteditable]')) {
+      e.preventDefault();
+      processBtn.click();
+    }
   });
 
   // ---------- Operations ----------
-  async function opPackAddAlpha(baseFile, alphaFile) {
+  async function opPackAddAlpha(baseFile, alphaFile, alphaInverted) {
     log(`PROCESS Add Alpha: base=${baseFile.name}, alpha=${alphaFile.name}`);
 
-    const bmpBase = await fileToBitmap(baseFile);
-    const baseData = drawBitmapToImageData(bmpBase);
-
-    const bmpA = await fileToBitmap(alphaFile);
-    const alphaData = drawBitmapToImageData(bmpA, baseData.width, baseData.height);
+    const baseData = await fileToImageData(baseFile);
+    const alphaData = resizeImageData(await fileToImageData(alphaFile), baseData.width, baseData.height);
 
     const out = new ImageData(baseData.width, baseData.height);
     const bd = baseData.data;
@@ -837,7 +860,7 @@
 
       // Assumes alpha image is grayscale => use R only
       let a = ad[i+0];
-      if (invertAlpha.checked) a = invertByte(a);
+      if (alphaInverted) a = invertByte(a);
       out.data[i+3] = a;
     }
 
@@ -847,23 +870,17 @@
     log(`Saved: ${outName}`);
   }
 
-  async function opPackCustomFourSlots() {
-    const baseFile = packRFile || packGFile || packBFile || packAFile;
-    log(`PROCESS Custom Pack: R=${packRFile?.name||'-'} G=${packGFile?.name||'-'} B=${packBFile?.name||'-'} A=${packAFile?.name||'-'}`);
-
-    const baseBmp = await fileToBitmap(baseFile);
-    const W = baseBmp.width, H = baseBmp.height;
-
-    async function loadSlotData(file) {
-      if (!file) return null;
-      const bmp = await fileToBitmap(file);
-      return drawBitmapToImageData(bmp, W, H).data;
+  async function opPackCustomFourSlots(slots) {
+    const baseIndex = slots.findIndex(slot => slot.file);
+    const baseFile = slots[baseIndex].file;
+    log('PROCESS Custom Pack: ' + slots.map((slot, i) => 'RGBA'[i] + '=' + (slot.file?.name || '-')).join(' '));
+    const baseData = await fileToImageData(baseFile);
+    const W = baseData.width, H = baseData.height;
+    const data = [];
+    for (let i = 0; i < slots.length; i++) {
+      data.push(!slots[i].file ? null : i === baseIndex ? baseData.data :
+        resizeImageData(await fileToImageData(slots[i].file), W, H).data);
     }
-
-    const dR = await loadSlotData(packRFile);
-    const dG = await loadSlotData(packGFile);
-    const dB = await loadSlotData(packBFile);
-    const dA = await loadSlotData(packAFile);
 
     function sampleFrom(slotData, i, ch, inv, defaultValue) {
       if (!slotData) return defaultValue;
@@ -875,10 +892,9 @@
 
     const out = new ImageData(W, H);
     for (let i = 0; i < out.data.length; i += 4) {
-      out.data[i+0] = sampleFrom(dR, i, chPackR.value, invPackR.checked, 0);
-      out.data[i+1] = sampleFrom(dG, i, chPackG.value, invPackG.checked, 0);
-      out.data[i+2] = sampleFrom(dB, i, chPackB.value, invPackB.checked, 0);
-      out.data[i+3] = sampleFrom(dA, i, chPackA.value, invPackA.checked, 255);
+      for (let c = 0; c < 4; c++) {
+        out.data[i+c] = sampleFrom(data[c], i, slots[c].channel, slots[c].invert, c === 3 ? 255 : 0);
+      }
     }
 
     const blob = await imageDataToBlob(out);
@@ -889,8 +905,7 @@
 
   async function opUnpackAll(file) {
     log(`PROCESS Unpack All: ${file.name}`);
-    const bmp = await fileToBitmap(file);
-    const src = drawBitmapToImageData(bmp);
+    const src = await fileToImageData(file);
 
     const bn = baseName(file.name);
     const orm = looksLikeORM(file.name);
@@ -910,8 +925,7 @@
 
   async function opUnpackOne(file, channel) {
     log(`PROCESS Unpack One: ${file.name} channel=${channel.toUpperCase()}`);
-    const bmp = await fileToBitmap(file);
-    const src = drawBitmapToImageData(bmp);
+    const src = await fileToImageData(file);
 
     const gray = channelToGrayImageData(src, channel);
     const blob = await imageDataToBlob(gray);
@@ -920,55 +934,13 @@
     log(`Saved: ${outName}`);
   }
 
-  // ---------- Disable/enable main based on op ----------
-  function applyMainEnabledState() {
-    const op = opSel.value;
-    if (op === 'pack_add_alpha' || op === 'pack_custom') {
-      setMainDropActive(false, "Main disabled for Pack. Use the dedicated slots.");
-    } else {
-      setMainDropActive(true);
-      updateHint();
-    }
-  }
-
   // When any pack options change, just update button enable (no auto export)
   for (const ctl of [chPackR, chPackG, chPackB, chPackA, invPackR, invPackG, invPackB, invPackA, invertAlpha]) {
     ctl.addEventListener('change', updateProcessEnabled);
   }
 
   // ---------- Init ----------
-  function init() {
-    // Populate ops
-    opSel.innerHTML = "";
-    for (const op of OPS[modeSel.value]) {
-      const o = document.createElement('option');
-      o.value = op.value;
-      o.textContent = op.label;
-      opSel.appendChild(o);
-    }
-    updateUI();
-  }
-
-  modeSel.addEventListener('change', () => {
-    // Rebuild ops when switching pack/unpack
-    opSel.innerHTML = "";
-    for (const op of OPS[modeSel.value]) {
-      const o = document.createElement('option');
-      o.value = op.value;
-      o.textContent = op.label;
-      opSel.appendChild(o);
-    }
-    updateUI();
-  });
-
-  opSel.addEventListener('change', () => {
-    updateUI();
-    applyMainEnabledState();
-  });
-
-  // Ensure main state matches at start
-  init();
-  applyMainEnabledState();
+  populateOps();
   setStatus("Idle");
 })();
 </script>
